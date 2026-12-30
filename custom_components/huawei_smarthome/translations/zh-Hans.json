@@ -9,6 +9,24 @@
           "password": "密码"
         }
       },
+      "login": {
+        "title": "正在登录",
+        "progress": {
+          "login": "正在登录华为账号并换取令牌，通常需要 5~30 秒。"
+        }
+      },
+      "dispatch": {
+        "title": "正在发送验证码",
+        "progress": {
+          "dispatch": "正在请求华为发送验证码，可能需要几秒。"
+        }
+      },
+      "verify": {
+        "title": "正在验证",
+        "progress": {
+          "verify": "正在校验验证码并建立会话。"
+        }
+      },
       "challenge_channel": {
         "title": "验证方式",
         "description": "选择华为发送验证码的方式。账号为用户名或邮箱时，请改用该账号绑定的手机号登录。",

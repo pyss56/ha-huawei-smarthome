@@ -9,6 +9,24 @@
           "password": "密碼"
         }
       },
+      "login": {
+        "title": "正在登入",
+        "progress": {
+          "login": "正在登入華為帳號並換取權杖，通常需要 5~30 秒。"
+        }
+      },
+      "dispatch": {
+        "title": "正在傳送驗證碼",
+        "progress": {
+          "dispatch": "正在請求華為傳送驗證碼，可能需要幾秒。"
+        }
+      },
+      "verify": {
+        "title": "正在驗證",
+        "progress": {
+          "verify": "正在校驗驗證碼並建立工作階段。"
+        }
+      },
       "challenge_channel": {
         "title": "驗證方式",
         "description": "選擇華為傳送驗證碼的方式。帳號為使用者名稱或電子郵件時，請改用該帳號繫結的手機號碼登入。",

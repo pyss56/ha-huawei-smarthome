@@ -9,6 +9,24 @@
           "password": "Password"
         }
       },
+      "login": {
+        "title": "Signing in",
+        "progress": {
+          "login": "Signing in to Huawei and exchanging tokens. This usually takes 5-30 seconds."
+        }
+      },
+      "dispatch": {
+        "title": "Requesting a code",
+        "progress": {
+          "dispatch": "Asking Huawei to send the verification code. This can take a few seconds."
+        }
+      },
+      "verify": {
+        "title": "Verifying",
+        "progress": {
+          "verify": "Checking the code and opening the session."
+        }
+      },
       "challenge_channel": {
         "title": "Verification method",
         "description": "Choose how Huawei should send the verification code. If you signed in with a username or email address, use the phone number bound to that account instead.",

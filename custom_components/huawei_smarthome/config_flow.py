@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Mapping
 import logging
 from typing import Any
@@ -45,6 +46,11 @@ _LOGGER = logging.getLogger(__name__)
 
 CONF_CHALLENGE_CHANNEL = "challenge_channel"
 
+# The Huawei login chain is a series of blocking requests (getResource, login,
+# stAuth, user info, OAuth, HMS-Lite). Each one can hang for the transport
+# timeout, so a single attempt is capped here and surfaced as a failure.
+AUTH_STEP_TIMEOUT = 90.0
+
 # Email is offered by Huawei but has no working dispatch endpoint, so it is not
 # selectable: picking it would leave the user with a code that never arrives.
 _SELECTABLE_CHALLENGE_KINDS = (CHALLENGE_KIND_DEVICE, CHALLENGE_KIND_SMS)
@@ -63,6 +69,11 @@ class HuaweiSmartHomeConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         self._session: AuthSession | None = None
         self._snapshot: RemoteDiscoverySnapshot | None = None
         self._reauth_entry: config_entries.ConfigEntry | None = None
+        self._login_task: asyncio.Task[Any] | None = None
+        self._dispatch_task: asyncio.Task[Any] | None = None
+        self._verify_task: asyncio.Task[Any] | None = None
+        self._login_error = "invalid_auth"
+        self._verify_error = "invalid_auth"
 
     async def async_step_user(
         self,
@@ -82,6 +93,13 @@ class HuaweiSmartHomeConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     identity = await ClientIdentityStore(self.hass).async_get_or_create(
                         account
                     )
+                except ValueError as error:
+                    _LOGGER.warning(
+                        "Huawei SmartHome client identity is unusable: %s",
+                        type(error).__name__,
+                    )
+                    errors["base"] = "cannot_connect"
+                else:
                     self._identity = identity
                     self._provider = HuaweiSmartHomeAuthProvider(
                         device_id=str(identity["device_id"]),
@@ -89,40 +107,87 @@ class HuaweiSmartHomeConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                         pushtmid=str(identity["pushtmid"]),
                         identity_fingerprint=str(identity["identity_fingerprint"]),
                     )
-                    result = await self._provider.async_begin_login(account, password)
-                except InvalidCredentialsError:
-                    errors["base"] = "invalid_auth"
-                except ValueError as error:
-                    _LOGGER.warning(
-                        "Huawei SmartHome client identity is unusable: %s",
-                        type(error).__name__,
+                    self._login_task = self.hass.async_create_task(
+                        self._async_login(account, password)
                     )
-                    errors["base"] = "cannot_connect"
-                except AuthenticationError as error:
-                    _LOGGER.warning(
-                        "Huawei SmartHome account login failed: %s",
-                        type(error).__name__,
+                    return self.async_show_progress(
+                        step_id="login",
+                        progress_action="login",
+                        progress_task=self._login_task,
                     )
-                    errors["base"] = "cannot_connect"
-                else:
-                    if result.challenge is not None:
-                        self._challenge = result.challenge
-                        return await self.async_step_challenge_channel()
-                    if result.session is not None:
-                        self._session = result.session
-                        return await self._prepare_discovery()
-                    errors["base"] = "invalid_auth"
 
         return self.async_show_form(
             step_id="user",
-            data_schema=vol.Schema(
-                {
-                    vol.Required(CONF_ACCOUNT): str,
-                    vol.Required(CONF_PASSWORD): str,
-                }
-            ),
+            data_schema=_credential_schema(),
             errors=errors,
         )
+
+    async def _async_login(self, account: str, password: str):
+        """Run the multi-request login chain outside the event loop."""
+
+        if self._provider is None:
+            raise AuthenticationError("no authentication provider")
+        return await asyncio.wait_for(
+            self._provider.async_begin_login(account, password),
+            timeout=AUTH_STEP_TIMEOUT,
+        )
+
+    async def async_step_login(
+        self,
+        user_input: dict[str, Any] | None = None,
+    ) -> ConfigFlowResult:
+        """Report the outcome of the background login task."""
+
+        task = self._login_task
+        self._login_task = None
+        if task is None or task.cancelled():
+            self._login_error = "cannot_connect"
+            return self.async_show_progress_done(next_step_id="login_failed")
+        try:
+            result = task.result()
+        except InvalidCredentialsError:
+            self._login_error = "invalid_auth"
+            return self.async_show_progress_done(next_step_id="login_failed")
+        except TimeoutError:
+            _LOGGER.warning("Huawei SmartHome login timed out")
+            self._login_error = "cannot_connect"
+            return self.async_show_progress_done(next_step_id="login_failed")
+        except (AuthenticationError, ValueError) as error:
+            _LOGGER.warning(
+                "Huawei SmartHome account login failed: %s",
+                type(error).__name__,
+            )
+            self._login_error = "cannot_connect"
+            return self.async_show_progress_done(next_step_id="login_failed")
+
+        if result.challenge is not None:
+            self._challenge = result.challenge
+            return self.async_show_progress_done(next_step_id="challenge_channel")
+        if result.session is not None:
+            self._session = result.session
+            return self.async_show_progress_done(next_step_id="finalize")
+        self._login_error = "invalid_auth"
+        return self.async_show_progress_done(next_step_id="login_failed")
+
+    async def async_step_login_failed(
+        self,
+        user_input: dict[str, Any] | None = None,
+    ) -> ConfigFlowResult:
+        """Return to the credential form after a failed login."""
+
+        return self.async_show_form(
+            step_id="user",
+            data_schema=_credential_schema(),
+            errors={"base": self._login_error},
+        )
+
+    async def async_step_finalize(
+        self,
+        user_input: dict[str, Any] | None = None,
+    ) -> ConfigFlowResult:
+        """Fetch the initial snapshot once a session exists."""
+
+        return await self._prepare_discovery()
 
     async def async_step_challenge_channel(
         self,
@@ -158,23 +223,62 @@ class HuaweiSmartHomeConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
         if self._provider is None:
             return self.async_abort(reason="cannot_connect")
+        self._dispatch_task = self.hass.async_create_task(
+            self._async_dispatch_channel(channel)
+        )
+        return self.async_show_progress(
+            step_id="dispatch",
+            progress_action="dispatch",
+            progress_task=self._dispatch_task,
+        )
+
+    async def _async_dispatch_channel(self, channel: ChallengeChannel):
+        """Run the blocking code-dispatch chain outside the event loop."""
+
+        if self._provider is None:
+            raise AuthenticationError("no authentication provider")
+        return await asyncio.wait_for(
+            self._provider.async_select_challenge_channel(channel),
+            timeout=AUTH_STEP_TIMEOUT,
+        )
+
+    async def async_step_dispatch(
+        self,
+        user_input: dict[str, Any] | None = None,
+    ) -> ConfigFlowResult:
+        """Report the outcome of the verification-code dispatch."""
+
+        task = self._dispatch_task
+        self._dispatch_task = None
+        if task is None or task.cancelled():
+            return self.async_show_progress_done(next_step_id="dispatch_failed")
         try:
-            self._challenge = await self._provider.async_select_challenge_channel(
-                channel
-            )
+            self._challenge = task.result()
         except InvalidCredentialsError:
-            return self.async_abort(reason="cannot_connect")
-        except AuthenticationError as error:
+            _LOGGER.warning("Huawei SmartHome code dispatch was rejected")
+            return self.async_show_progress_done(next_step_id="dispatch_failed")
+        except (AuthenticationError, TimeoutError) as error:
             _LOGGER.warning(
                 "Huawei SmartHome code dispatch failed: %s",
-                error,
+                type(error).__name__,
             )
-            return self.async_show_form(
-                step_id="challenge_channel",
-                data_schema=_channel_schema(_selectable_channels(self._challenge)),
-                errors={"base": "code_dispatch_failed"},
-            )
-        return await self.async_step_challenge()
+            return self.async_show_progress_done(next_step_id="dispatch_failed")
+        return self.async_show_progress_done(next_step_id="challenge")
+
+    async def async_step_dispatch_failed(
+        self,
+        user_input: dict[str, Any] | None = None,
+    ) -> ConfigFlowResult:
+        """Return to the channel picker when Huawei refused to send a code."""
+
+        channels = _selectable_channels(self._challenge)
+        if not channels:
+            return self.async_abort(reason="cannot_connect")
+        return self.async_show_form(
+            step_id="challenge_channel",
+            data_schema=_channel_schema(channels),
+            errors={"base": "code_dispatch_failed"},
+        )
 
     async def async_step_challenge(
         self,
@@ -186,19 +290,61 @@ class HuaweiSmartHomeConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             code = str(user_input.get("challenge_code", "")).strip()
             if not self._provider or not code:
                 return self._challenge_form("invalid_auth")
-            try:
-                self._session = await self._provider.async_complete_challenge(code)
-            except InvalidCredentialsError:
-                return self._challenge_form("invalid_auth")
-            except AuthenticationError as error:
-                _LOGGER.warning(
-                    "Huawei SmartHome challenge failed: %s",
-                    type(error).__name__,
-                )
-                return self.async_abort(reason="cannot_connect")
-            return await self._prepare_discovery()
+            self._verify_task = self.hass.async_create_task(
+                self._async_complete_challenge(code)
+            )
+            return self.async_show_progress(
+                step_id="verify",
+                progress_action="verify",
+                progress_task=self._verify_task,
+            )
 
         return self._challenge_form()
+
+    async def _async_complete_challenge(self, code: str):
+        """Run the blocking challenge submission outside the event loop."""
+
+        if self._provider is None:
+            raise AuthenticationError("no authentication provider")
+        return await asyncio.wait_for(
+            self._provider.async_complete_challenge(code),
+            timeout=AUTH_STEP_TIMEOUT,
+        )
+
+    async def async_step_verify(
+        self,
+        user_input: dict[str, Any] | None = None,
+    ) -> ConfigFlowResult:
+        """Report the outcome of the challenge submission."""
+
+        task = self._verify_task
+        self._verify_task = None
+        if task is None or task.cancelled():
+            self._verify_error = "invalid_auth"
+            return self.async_show_progress_done(next_step_id="verify_failed")
+        try:
+            self._session = task.result()
+        except InvalidCredentialsError:
+            self._verify_error = "invalid_auth"
+            return self.async_show_progress_done(next_step_id="verify_failed")
+        except (AuthenticationError, TimeoutError) as error:
+            _LOGGER.warning(
+                "Huawei SmartHome challenge failed: %s",
+                type(error).__name__,
+            )
+            self._verify_error = "cannot_connect"
+            return self.async_show_progress_done(next_step_id="verify_failed")
+        return self.async_show_progress_done(next_step_id="finalize")
+
+    async def async_step_verify_failed(
+        self,
+        user_input: dict[str, Any] | None = None,
+    ) -> ConfigFlowResult:
+        """Return to the challenge form when the code was rejected."""
+
+        if self._verify_error == "cannot_connect":
+            return self.async_abort(reason="cannot_connect")
+        return self._challenge_form(self._verify_error)
 
     def _challenge_form(self, error: str | None = None) -> ConfigFlowResult:
         """Render the device challenge form, always with the channel prompt."""
@@ -302,6 +448,13 @@ class HuaweiSmartHomeConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             data=data,
         )
 
+    async def async_remove(self) -> None:
+        """Cancel background auth work when the flow goes away."""
+
+        for task in (self._login_task, self._dispatch_task, self._verify_task):
+            if task is not None and not task.done():
+                task.cancel()
+
     def _api(self) -> SmartHomeDiscoveryApi:
         """Build the discovery client on Home Assistant's shared session."""
 
@@ -317,6 +470,17 @@ class HuaweiSmartHomeConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         """Return the remote-home selection flow."""
 
         return HuaweiSmartHomeOptionsFlow(config_entry)
+
+
+def _credential_schema() -> vol.Schema:
+    """Build the account credential form."""
+
+    return vol.Schema(
+        {
+            vol.Required(CONF_ACCOUNT): str,
+            vol.Required(CONF_PASSWORD): str,
+        }
+    )
 
 
 def _home_schema(options: Mapping[str, str]) -> vol.Schema:
